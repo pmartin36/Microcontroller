@@ -24,5 +24,6 @@ const uint8_t GLYPH_G[glyph_height] = {0b011, 0b100, 0b101, 0b101, 0b011};
 const uint8_t GLYPH_DASH[glyph_height] = {0b000, 0b000, 0b111, 0b000, 0b000};
 const uint8_t GLYPH_A[glyph_height] = {0b010, 0b101, 0b111, 0b101, 0b101};
 const uint8_t GLYPH_P[glyph_height] = {0b110, 0b101, 0b110, 0b100, 0b100};
+const uint8_t GLYPH_PERCENT[glyph_height] = {0b101, 0b001, 0b010, 0b100, 0b101};
 
 #endif

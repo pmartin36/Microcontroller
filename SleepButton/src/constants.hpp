@@ -19,13 +19,15 @@ constexpr int total_firework_lights = 47;
 constexpr uint8_t clock_digit_level = 217;
 constexpr uint8_t clock_colon_level = 58;
 
-// the button is active daily for active_duration_minutes starting at the active hour
-constexpr int default_active_hour = 23;
+// the button is active daily for active_duration_minutes starting active_start_minute past the active hour
+constexpr int default_active_hour = 22;
+constexpr int active_start_minute = 15;
 constexpr int active_duration_minutes = 60;
 
-// the count shows for count_display_ms in the active window and count_display_outside_ms outside it
-constexpr unsigned long count_display_ms = 4000;
-constexpr unsigned long count_display_outside_ms = count_display_ms / 2;
+// a press shows the count and then the score, each scrolling in from the top over count_scroll_ms and holding
+// for sequence_stage_ms in the active window and sequence_stage_outside_ms outside it
+constexpr unsigned long sequence_stage_ms = 2000;
+constexpr unsigned long sequence_stage_outside_ms = 1500;
 constexpr unsigned long count_scroll_ms = 250;
 constexpr unsigned long count_reveal_delay_ms = 100;
 // the wave beside the count sloshes between the count and the screen edge, a column every
@@ -78,6 +80,16 @@ constexpr unsigned long ring_ripple_ms = 300;
 // the crest lifts rings within ring_ripple_half_width rings of it, most at the crest
 constexpr float ring_ripple_half_width = 1.5;
 constexpr unsigned long ring_fade_ms = 400;
+
+// the habit score is an exponential moving average of the daily result that halves a day's weight every
+// score_half_life_days days; habit_start_day, in calendarDay form, is the first day the habit was tracked
+constexpr float score_half_life_days = 13;
+constexpr int32_t habit_start_day = 2026 * 1000 + 320; // November 17, 2026
+
+// before the day's press the outer ring has a red head going around once every ring_tail_lap_ms with a
+// ring_tail_length pixel tail
+constexpr unsigned long ring_tail_lap_ms = 3000;
+constexpr float ring_tail_length = 8;
 
 // a press that does not count flashes the outer firework ring up to full and back over ring_flash_ms
 constexpr unsigned long ring_flash_ms = 400;

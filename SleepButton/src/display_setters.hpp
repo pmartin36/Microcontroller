@@ -36,12 +36,20 @@ void setDisplayAsNumber(uint16_t num, Adafruit_NeoPixel& strip, uint32_t color, 
   displayAlignedNumber(strip, num, lights_per_row / 2, color, 0, Alignment::CENTER_ALIGN, yOffset);
 }
 
-// a one-pixel-wide arch on both sides of the centered number drawn by setDisplayAsNumber, mirrored, with a
-// blank column beside the number; its crest bounces between the number and the screen edge at a constant
-// speed, with its height scaled by envelope (0 to 1); its colors come from a rainbow that flows outward
-// across the columns faster than the crest moves
-void setDisplayAsWave(uint16_t num, Adafruit_NeoPixel& strip, unsigned long elapsedMs, float envelope, uint8_t level, int yOffset = 0) {
-  int halfWidth = (digitCount(num) * 4 - 2) / 2;
+// a 0-100 percent followed by a percent sign, centered like setDisplayAsNumber
+void setDisplayAsPercent(uint8_t percent, Adafruit_NeoPixel& strip, uint32_t color, int yOffset = 0) {
+  int digits = digitCount(percent);
+  int left = lights_per_row / 2 + 1 - 2 * (digits + 1);
+  displayAlignedNumber(strip, percent, left, color, 0, Alignment::LEFT_ALIGN, yOffset);
+  writeGlyphAtPosition(strip, GLYPH_PERCENT, left + 4 * digits, color, yOffset);
+}
+
+// a one-pixel-wide arch on both sides of centered text glyphs characters long, mirrored, with a blank column
+// beside the text; its crest bounces between the text and the screen edge at a constant speed, with its
+// height scaled by envelope (0 to 1); its colors come from a rainbow that flows outward across the columns
+// faster than the crest moves
+void setDisplayAsWave(uint8_t glyphs, Adafruit_NeoPixel& strip, unsigned long elapsedMs, float envelope, uint8_t level, int yOffset = 0) {
+  int halfWidth = (glyphs * 4 - 2) / 2;
   int left = lights_per_row / 2 - halfWidth;
   int right = lights_per_row / 2 + halfWidth;
 

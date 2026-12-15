@@ -71,15 +71,15 @@ int32_t calendarDay(const struct tm& t) {
   return (t.tm_year + 1900) * 1000 + t.tm_yday;
 }
 
-// identifies the day the current active window started on, in calendarDay form
+// identifies the day the latest active window started on, in calendarDay form
 int32_t activeWindowDay(const struct tm& t, int activeHour) {
   struct tm start = t;
   start.tm_hour = activeHour;
-  start.tm_min = 0;
+  start.tm_min = active_start_minute;
   start.tm_sec = 0;
   start.tm_isdst = -1;
-  if(t.tm_hour < activeHour) {
-    // the window crosses midnight and started the previous day
+  if(t.tm_hour * 60 + t.tm_min < activeHour * 60 + active_start_minute) {
+    // today's window has not started, so the latest one started the previous day
     start.tm_mday -= 1;
   }
   mktime(&start);
@@ -87,9 +87,19 @@ int32_t activeWindowDay(const struct tm& t, int activeHour) {
   return calendarDay(start);
 }
 
+// counts days since 1970 for a calendarDay, so days can be subtracted across years
+int32_t epochDay(int32_t day) {
+  struct tm noon = {};
+  noon.tm_year = day / 1000 - 1900;
+  noon.tm_mday = 1 + day % 1000;
+  noon.tm_hour = 12;
+  noon.tm_isdst = -1;
+  return mktime(&noon) / 86400;
+}
+
 bool isActiveTime(const struct tm& t, int activeHour) {
   int now = t.tm_hour * 60 + t.tm_min;
-  int start = activeHour * 60;
+  int start = activeHour * 60 + active_start_minute;
   int end = (start + active_duration_minutes) % (24 * 60);
 
   if(start <= end) {

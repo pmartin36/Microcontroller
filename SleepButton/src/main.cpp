@@ -23,12 +23,15 @@ bool dayCounted(const struct tm& t);
 uint32_t flashedRingColor(uint32_t color);
 void syncClockIfDue();
 float activePulse();
-float ringBreath();
 void scrollToward(float target);
 float scrollOffset();
-void drawPushCount(int scrollRows);
+void drawCountAndScore(int scrollRows);
 void setOuterRing(uint32_t color);
-unsigned long countHoldLeft();
+void drawOuterRingTail();
+int sequenceTarget();
+unsigned long stageLeft();
+void updateScore(const struct tm& t);
+uint8_t scorePercent(bool countToday);
 
 Adafruit_NeoPixel numStrip(total_lights, LIGHT_PIN, NEO_GRB + NEO_KHZ800);
 Adafruit_NeoPixel fireworkStrip(total_firework_lights, FIREWORK_PIN, NEO_GRB + NEO_KHZ800);
@@ -39,24 +42,37 @@ unsigned long lastChange = 0;
 
 bool clockEnabled = false;
 unsigned long lastSyncAttempt = 0;
-// the count shows for countHoldMs from countHoldStart, then scrolls back to the clock
-unsigned long countHoldStart = 0;
-unsigned long countHoldMs = 0;
+// a press starts a sequence at sequenceStart: the count scrolls in and holds, then the score scrolls in below
+// it pushing the count out, then everything scrolls back to the clock; each stage is count_scroll_ms plus
+// sequenceStageMs long
+bool sequenceShowing = false;
+unsigned long sequenceStart = 0;
+unsigned long sequenceStageMs = sequence_stage_ms;
 int pushCount = 0;
 int shownCount = 0;
 unsigned long pressStart = 0;
 
-// the push count sits one blank row above the clock and both scroll down together
+// the push count sits one blank row above the clock and the score one blank row above the count, and all
+// scroll down together
 constexpr int count_scroll_rows = glyph_height + 1;
+constexpr int score_scroll_rows = 2 * count_scroll_rows;
 float scrollFrom = 0;
 float scrollTo = 0;
 unsigned long scrollStart = 0;
 
 // the count goes up only on the first press of each day's active window; that press lands on the
-// previous count, then reveals the new one in white with a sloshing rainbow wave
+// previous count, then reveals the new one in white with a sloshing rainbow wave, and the score that follows
+// shows in white with the wave too
 bool revealCount = false;
+unsigned long countingPressTime = 0;
 int countBeforePress = 0;
 int32_t lastCountedDay = 0;
+
+// the habit score through scoreDay, the last window day it includes, in epochDay form; 0 until it is first set
+float habitScore = 0;
+int32_t scoreDay = 0;
+uint8_t shownScore = 0;
+const float score_daily_keep = powf(0.5f, 1 / score_half_life_days);
 
 Preferences prefs;
 uint8_t activeHour = default_active_hour;
@@ -69,7 +85,7 @@ unsigned long lastSettingTap = 0;
 bool debugMode = false;
 
 // the counting press plays a random firework effect; debug fireworks mode, which a long press toggles, shows
-// only the snake on the matrix, breathes the outer ring between effects, and plays the next effect on each press
+// only the snake on the matrix, shows the red tail ring between effects, and plays the next effect on each press
 bool fireworksMode = false;
 bool longPressHandled = false;
 int nextFireworkEffect = 0;
@@ -103,9 +119,11 @@ void setup() {
   debugMode = digitalRead(DEBUG_PIN) == LOW;
 
   prefs.begin("sleepbutton", false);
-  activeHour = prefs.getUChar("active_hour", default_active_hour);
+  activeHour = prefs.getUChar("start_hour", default_active_hour);
   pushCount = prefs.getInt("push_count", 0);
   lastCountedDay = prefs.getInt("counted_day", 0);
+  habitScore = prefs.getFloat("score", 0);
+  scoreDay = prefs.getInt("score_day", 0);
 
   numStrip.begin();
   numStrip.setBrightness(50);
@@ -147,7 +165,7 @@ void loop() {
 
   syncClockIfDue();
 
-  scrollToward(countHoldLeft() > 0 ? count_scroll_rows : 0);
+  scrollToward(sequenceTarget());
   int scrollRows = lroundf(scrollOffset());
 
   numStrip.clear();
@@ -155,12 +173,15 @@ void loop() {
   uint32_t colonColor = numStrip.Color(0, 0, clock_colon_level);
 
   uint32_t ringColor = 0;
+  bool ringTail = false;
 
   struct tm t;
   if(clockEnabled && getLocalTime(&t)) {
+    updateScore(t);
+
     if(isActiveTime(t, activeHour)) {
       // the clock pulses through the window, red until the day's press and green after; until the press,
-      // the outer ring breathes red along with it
+      // a red tail goes around the outer ring
       float pulse = activePulse();
       if(dayCounted(t)) {
         digitColor = numStrip.Color(0, clock_digit_level * pulse, 0);
@@ -169,7 +190,7 @@ void loop() {
       else {
         digitColor = numStrip.Color(clock_digit_level * pulse, 0, 0);
         colonColor = numStrip.Color(clock_colon_level * pulse, 0, 0);
-        ringColor = fireworkStrip.Color(clock_digit_level * ringBreath(), 0, 0);
+        ringTail = true;
       }
     }
     else if(dayCounted(t)) {
@@ -183,14 +204,17 @@ void loop() {
   else {
     setDisplayAsClockPlaceholder(numStrip, digitColor, colonColor, scrollRows);
   }
-  drawPushCount(scrollRows);
+  drawCountAndScore(scrollRows);
   numStrip.show();
 
   if(playingFireworkEffect >= 0) {
     drawFireworkEffect();
   }
+  else if(ringTail) {
+    drawOuterRingTail();
+  }
   else {
-    // the outer firework ring breathes red in the window until the day's press and is dark otherwise
+    // the outer firework ring is dark outside the tail, apart from flashes
     setOuterRing(flashedRingColor(ringColor));
   }
 
@@ -235,10 +259,61 @@ uint32_t flashedRingColor(uint32_t color) {
   return fireworkStrip.Color(blended[0], blended[1], blended[2]);
 }
 
-// how much longer the count shows; timing by elapsed time keeps it right when millis() wraps
-unsigned long countHoldLeft() {
-  unsigned long held = millis() - countHoldStart;
-  return held < countHoldMs ? countHoldMs - held : 0;
+// the scroll the sequence is at: the count, then the score, then back to the clock; timing by elapsed time
+// keeps it right when millis() wraps
+int sequenceTarget() {
+  if(!sequenceShowing) return 0;
+
+  unsigned long elapsed = millis() - sequenceStart;
+  unsigned long stage = count_scroll_ms + sequenceStageMs;
+  if(elapsed < stage) return count_scroll_rows;
+  if(elapsed < 2 * stage) return score_scroll_rows;
+
+  sequenceShowing = false;
+  return 0;
+}
+
+// how much longer the current stage of the sequence shows
+unsigned long stageLeft() {
+  if(!sequenceShowing) return 0;
+
+  unsigned long stage = count_scroll_ms + sequenceStageMs;
+  unsigned long intoStage = (millis() - sequenceStart) % stage;
+  return stage - intoStage;
+}
+
+// brings the score up to the last window that has ended: each day whose window ended without the day's
+// press counts as a miss; the first time, it is seeded from the count, as though the days counted since
+// habit_start_day were spread evenly
+void updateScore(const struct tm& t) {
+  int32_t lastEnded = epochDay(activeWindowDay(t, activeHour)) - (isActiveTime(t, activeHour) ? 1 : 0);
+  if(lastEnded == scoreDay) return;
+
+  int32_t countedDay = epochDay(lastCountedDay);
+  if(scoreDay == 0) {
+    int days = lastEnded - epochDay(habit_start_day) + 1;
+    int counted = pushCount - (countedDay > lastEnded ? 1 : 0);
+    habitScore = days > 0 ? min(1.f, (float)counted / days) * (1 - powf(score_daily_keep, days)) : 0;
+  }
+  else if(lastEnded > scoreDay) {
+    habitScore *= powf(score_daily_keep, lastEnded - scoreDay);
+    if(countedDay > scoreDay && countedDay <= lastEnded) {
+      habitScore += (1 - score_daily_keep) * powf(score_daily_keep, lastEnded - countedDay);
+    }
+  }
+  scoreDay = lastEnded;
+
+  prefs.putFloat("score", habitScore);
+  prefs.putInt("score_day", scoreDay);
+}
+
+// the score as a whole percent, counting the current window's press when countToday is set
+uint8_t scorePercent(bool countToday) {
+  float score = habitScore;
+  if(countToday) {
+    score = score * score_daily_keep + (1 - score_daily_keep);
+  }
+  return lroundf(min(1.f, score) * 100);
 }
 
 // starts a count_scroll_ms scroll from the current offset; a reversal mid-scroll starts from where it is
@@ -262,11 +337,23 @@ float activePulse() {
   return 0.85f + 0.15f * sinf(2 * PI * (millis() % 3000) / 3000.f);
 }
 
-// the outer ring's brightness factor: in step with activePulse, but from dark to full, squared so it rests
-// dim and swells briefly to the peak
-float ringBreath() {
-  float swell = 0.5f + 0.5f * sinf(2 * PI * (millis() % 3000) / 3000.f);
-  return swell * swell;
+// a red head goes clockwise around the outer ring trailing a fading tail; it draws every frame, so the next
+// setOuterRing redraws the ring
+void drawOuterRingTail() {
+  const auto& ring = fireworksRingInfo[3];
+  float head = (float)(millis() % ring_tail_lap_ms) / ring_tail_lap_ms * ring.length;
+
+  for(int i = 0; i < ring.length; i++) {
+    // virtual indexes count counterclockwise, so the head moves toward lower indexes and the tail trails above
+    float behind = fmodf(i - (ring.length - head), ring.length);
+    if(behind < 0) behind += ring.length;
+    if(behind > ring.length - 1) behind -= ring.length;
+
+    uint8_t level = clock_digit_level * tailLevel(behind, ring_tail_length);
+    setFireworkPixel(fireworkStrip, ring.start + i, fireworkStrip.gamma32(fireworkStrip.Color(level, 0, 0)));
+  }
+  fireworkStrip.show();
+  shownRingColor = ring_color_unknown;
 }
 
 void handleButton(int button) {
@@ -319,21 +406,26 @@ void onRelease() {
 void showPushCount() {
   Serial.println("pushed");
 
-  // a press that starts a scroll in decides whether this showing counts; presses while it shows only restart the timer
+  // a press that starts a scroll in decides whether this showing counts; presses while it shows restart the
+  // sequence
   if(scrollTo == 0 && debugMode) {
-    // debug previews the counting press every time with a temporary count that is never stored
+    // debug previews the counting press every time with a temporary count and score that are never stored
     revealCount = true;
+    countingPressTime = millis();
     countBeforePress = pushCount;
     shownCount = pushCount + 1;
+    shownScore = scorePercent(true);
   }
   else if(scrollTo == 0) {
     revealCount = false;
 
     struct tm t;
-    if(getLocalTime(&t, 0) && isActiveTime(t, activeHour)) {
+    bool haveTime = getLocalTime(&t, 0);
+    if(haveTime && isActiveTime(t, activeHour)) {
       int32_t day = activeWindowDay(t, activeHour);
       if(day != lastCountedDay) {
         revealCount = true;
+        countingPressTime = millis();
         countBeforePress = pushCount;
         pushCount++;
         lastCountedDay = day;
@@ -345,10 +437,12 @@ void showPushCount() {
       }
     }
     shownCount = pushCount;
+    // through the window the score does not yet include the window's press, so it is added here
+    shownScore = scorePercent(haveTime && isActiveTime(t, activeHour) && dayCounted(t));
   }
 
-  // debug previews only the count; otherwise a press that does not count flashes the outer ring, unless a
-  // celebration is playing on the rings, including the one the counting press just started
+  // debug previews only the count and score; otherwise a press that does not count flashes the outer ring,
+  // unless a celebration is playing on the rings, including the one the counting press just started
   if(!debugMode && playingFireworkEffect < 0) {
     struct tm t;
     bool met = getLocalTime(&t, 0) && dayCounted(t);
@@ -357,37 +451,51 @@ void showPushCount() {
     ringFlashColor = met ? fireworkStrip.Color(0, 255, 0) : fireworkStrip.Color(255, 0, 0);
   }
 
-  // the display timer starts once the count has scrolled in; presses while it shows restart it; debug treats
-  // every press as inside the window
+  // debug treats every press as inside the window
   struct tm now;
   bool inWindow = debugMode || (getLocalTime(&now, 0) && isActiveTime(now, activeHour));
-  scrollToward(count_scroll_rows);
-  countHoldStart = millis();
-  countHoldMs = count_scroll_ms - min(count_scroll_ms, millis() - scrollStart)
-      + (inWindow ? count_display_ms : count_display_outside_ms);
+  sequenceShowing = true;
+  sequenceStart = millis();
+  sequenceStageMs = inWindow ? sequence_stage_ms : sequence_stage_outside_ms;
 }
 
-// draws the push count above the clock at the current scroll
-void drawPushCount(int scrollRows) {
+// draws the count above the clock and the score above the count at the current scroll
+void drawCountAndScore(int scrollRows) {
   if(scrollRows <= 0) return;
 
   int countOffset = scrollRows - count_scroll_rows;
-  // the old count shows while scrolling in and for count_reveal_delay_ms after landing
-  bool beforeReveal = scrollTo == count_scroll_rows && millis() - scrollStart < count_scroll_ms + count_reveal_delay_ms;
-  bool showOld = revealCount && beforeReveal;
+  int scoreOffset = scrollRows - score_scroll_rows;
+  uint32_t red = numStrip.Color(clock_digit_level, 0, 0);
+  uint32_t white = numStrip.Color(clock_digit_level, clock_digit_level, clock_digit_level);
 
-  if(!revealCount || showOld) {
-    setDisplayAsNumber(showOld ? countBeforePress : shownCount, numStrip, numStrip.Color(clock_digit_level, 0, 0), countOffset);
+  if(!revealCount) {
+    setDisplayAsNumber(shownCount, numStrip, red, countOffset);
+    setDisplayAsPercent(shownScore, numStrip, red, scoreOffset);
     return;
   }
 
-  setDisplayAsNumber(shownCount, numStrip, numStrip.Color(clock_digit_level, clock_digit_level, clock_digit_level), countOffset);
+  // the counting press shows the old count while scrolling in and for count_reveal_delay_ms after landing;
+  // a restarted sequence goes straight to the new one
+  unsigned long revealTime = count_scroll_ms + count_reveal_delay_ms;
+  unsigned long sinceCountingPress = millis() - countingPressTime;
+  if(sinceCountingPress < revealTime) {
+    setDisplayAsNumber(countBeforePress, numStrip, red, countOffset);
+    return;
+  }
 
-  // the wave sloshes until the last wave_settle_ms before the count scrolls away, including when presses extend it
-  unsigned long sinceReveal = millis() - (scrollStart + count_scroll_ms + count_reveal_delay_ms);
+  setDisplayAsNumber(shownCount, numStrip, white, countOffset);
+  setDisplayAsPercent(shownScore, numStrip, white, scoreOffset);
+
+  // the wave sloshes beside whichever is showing until the last wave_settle_ms before it scrolls away
+  float envelope = min(1.f, (float)stageLeft() / wave_settle_ms);
   if(scrollTo == count_scroll_rows) {
-    float envelope = min(1.f, (float)countHoldLeft() / wave_settle_ms);
-    setDisplayAsWave(shownCount, numStrip, sinceReveal, envelope, clock_digit_level, countOffset);
+    setDisplayAsWave(digitCount(shownCount), numStrip, sinceCountingPress - revealTime, envelope, clock_digit_level, countOffset);
+  }
+  else if(scrollTo == score_scroll_rows) {
+    unsigned long intoSequence = millis() - sequenceStart;
+    unsigned long scoreStart = count_scroll_ms + sequenceStageMs;
+    unsigned long sinceScore = intoSequence > scoreStart ? intoSequence - scoreStart : 0;
+    setDisplayAsWave(digitCount(shownScore) + 1, numStrip, sinceScore, envelope, clock_digit_level, scoreOffset);
   }
 }
 
@@ -401,11 +509,11 @@ void enterSettingMode() {
 
 void exitSettingMode() {
   settingMode = false;
-  countHoldMs = 0;
+  sequenceShowing = false;
   scrollFrom = 0;
   scrollTo = 0;
   if(activeHour != savedActiveHour) {
-    prefs.putUChar("active_hour", activeHour);
+    prefs.putUChar("start_hour", activeHour);
   }
 }
 
@@ -462,7 +570,7 @@ void toggleFireworksMode() {
   fireworksMode = !fireworksMode;
 
   // drop any count showing so it does not resume mid-scroll after fireworks mode
-  countHoldMs = 0;
+  sequenceShowing = false;
   scrollFrom = 0;
   scrollTo = 0;
 
@@ -508,7 +616,7 @@ void debugLoop() {
     toggleFireworksMode();
   }
 
-  scrollToward(countHoldLeft() > 0 ? count_scroll_rows : 0);
+  scrollToward(sequenceTarget());
   int scrollRows = lroundf(scrollOffset());
 
   // redraw everything each frame so the pixel the snake leaves is restored
@@ -518,13 +626,13 @@ void debugLoop() {
     drawFireworkEffect();
   }
   else if(fireworksMode) {
-    // between effects the outer ring breathes red, as it does in the window before the day's press
-    setOuterRing(fireworkStrip.Color(clock_digit_level * ringBreath(), 0, 0));
+    // between effects the outer ring shows the red tail, as it does in the window before the day's press
+    drawOuterRingTail();
   }
   else {
     float pulse = activePulse();
     setDisplayAsDebugClock(numStrip, numStrip.Color(clock_digit_level * pulse, 0, 0), numStrip.Color(clock_colon_level * pulse, 0, 0), scrollRows);
-    drawPushCount(scrollRows);
+    drawCountAndScore(scrollRows);
   }
 
   // the snake steps 15 times a second through the whole strip
